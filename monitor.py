@@ -42,8 +42,27 @@ DEFAULT_CFG = {
     # 不加这条，人走出禁区后 miss_streak 永不增长，告警永不解除。
     "idle_timeout_s": 0.8,
     # demo 意外退出后多久重连（开机时摄像头枚举慢、USB 抖动都靠它兜底）
-    "restart_delay_s": 5
+    "restart_delay_s": 5,
+    # ---- 粮库业务配置 ----
+    "site": {"warehouse": "03", "shift": "夜班", "keeper": "—"},
+    "night_start_hour": 22,   # 22:00 起算非作业时段（高危）
+    "night_end_hour": 6,      # 到 06:00 结束
+    "dwell_warn_s": 120       # 单次滞留超过 2 分钟，标记"长时间滞留"
 }
+
+
+def is_night(cfg, ts=None):
+    """是否处于非作业时段（夜间无人值守）"""
+    h = time.localtime(ts).tm_hour
+    s, e = cfg.get("night_start_hour", 22), cfg.get("night_end_hour", 6)
+    return (h >= s or h < e) if s > e else (s <= h < e)
+
+
+LABEL_CN = {"person": "人员", "voice": "语音指令", "helmet": "安全帽", "no_helmet": "未戴安全帽"}
+
+
+def cn_labels(labels):
+    return "、".join(LABEL_CN.get(x, x) for x in labels)
 
 
 def load_cfg():
@@ -83,8 +102,14 @@ STATE = {
     "voice_until": 0.0,       # 语音触发的告警保持到这个时间点之前不自动解除
     "zone": CFG["zone"],
     "camera": CFG["camera"],
+    # ---- 粮库业务字段 ----
+    "site": CFG.get("site", {}),
+    "night": False,        # 当前是否非作业时段
+    "level": "none",       # none / warn / high
+    "dwell_s": 0,          # 本次告警已持续秒数
 }
 START_TS = time.time()
+MONO_START = time.monotonic()   # 用单调时钟算运行时长，避免 NTP 校时后跳变
 ALERT_EVENT = {"open": False, "start": None, "labels": set()}
 LAST_FRAME_TS = 0.0      # 最近一次"完整帧"的时间戳（含看门狗补帧）
 
@@ -149,6 +174,10 @@ def process_frame(boxes):
             STATE["alert"] = True
             STATE["alert_since"] = time.time()
             STATE["alert_count"] += 1
+            # 夜间非作业时段 = 高危；白天 = 提示
+            night = is_night(cfg)
+            STATE["night"] = night
+            STATE["level"] = "high" if night else "warn"
             ALERT_EVENT["open"] = True
             ALERT_EVENT["start"] = time.time()
             ALERT_EVENT["labels"] = set(labels)
@@ -156,10 +185,17 @@ def process_frame(boxes):
                 "type": "alert_start",
                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "labels": sorted(set(labels)),
+                "labels_cn": cn_labels(sorted(set(labels))),
                 "zone": "patrol_area",
+                "warehouse": STATE["site"].get("warehouse", "—"),
+                "shift": STATE["site"].get("shift", "—"),
+                "level": STATE["level"],
+                "high_risk": night,
             }
             write_event(evt)
-            print("[ALERT] 进入禁区:", labels)
+            print("[ALERT] %s进入 %s 号仓作业区：%s" % (
+                "【夜间】" if night else "", STATE["site"].get("warehouse", "—"),
+                cn_labels(labels)))
 
         # 解除告警（语音触发期间保持，不被普通帧判据抢掉）
         if (STATE["alert"] and STATE.get("miss_streak", 0) >= cfg["release_frames"]
@@ -167,15 +203,20 @@ def process_frame(boxes):
             dur = round(time.time() - (ALERT_EVENT["start"] or time.time()), 1)
             STATE["alert"] = False
             STATE["alert_since"] = None
+            STATE["level"] = "none"
+            STATE["dwell_s"] = 0
             ALERT_EVENT["open"] = False
             evt = {
                 "type": "alert_end",
                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "duration_s": dur,
                 "labels": sorted(ALERT_EVENT["labels"]),
+                "labels_cn": cn_labels(sorted(ALERT_EVENT["labels"])),
+                "warehouse": STATE["site"].get("warehouse", "—"),
+                "long_stay": dur >= cfg.get("dwell_warn_s", 120),
             }
             write_event(evt)
-            print("[ALERT] 解除，持续 %.1fs" % dur)
+            print("[ALERT] 解除，滞留 %.1fs%s" % (dur, "（超时滞留）" if dur >= cfg.get("dwell_warn_s", 120) else ""))
 
         if STATE["alert"] and ALERT_EVENT["open"]:
             ALERT_EVENT["labels"] |= set(labels)
@@ -279,7 +320,7 @@ PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>仓眼 · 边缘视觉监测终端</title>
+<title>仓眼 · 粮库值守终端</title>
 <style>
  body{margin:0;font-family:-apple-system,"Microsoft YaHei",sans-serif;background:#0f1115;color:#e6e6e6}
  header{padding:14px 20px;display:flex;align-items:center;gap:14px}
@@ -300,8 +341,10 @@ PAGE = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-<div class="banner">⚠ 检测到目标进入禁区</div>
-<header><div class="dot"></div><h1>仓眼 · 边缘视觉监测终端</h1><span class="muted" id="cam"></span></header>
+<div class="banner" id="banner">⚠ 检测到人员进入作业区</div>
+<header><div class="dot"></div><h1>仓眼 · 粮库值守终端</h1>
+  <span class="tag" id="site">—</span>
+  <span class="muted" id="cam"></span></header>
 <main>
   <div class="card">
     <div class="row">
@@ -315,6 +358,22 @@ PAGE = """<!DOCTYPE html>
     <div class="k">当前检测目标</div>
     <ul id="objs"></ul>
   </div>
+  <div class="card">
+    <div class="k">粮情 · RA4M2 传感器板（9600 串口）</div>
+    <div class="row">
+      <div><div class="k">仓温</div><div class="v" id="stemp">--</div></div>
+      <div><div class="k">湿度</div><div class="v" id="shum">--</div></div>
+      <div><div class="k">氨气</div><div class="v" id="snh3">--</div></div>
+      <div><div class="k">CO₂</div><div class="v" id="sco2">--</div></div>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <div><div class="k">粮温 1</div><div class="v" id="st1">--</div></div>
+      <div><div class="k">粮温 2</div><div class="v" id="st2">--</div></div>
+      <div><div class="k">粮温 3</div><div class="v" id="st3">--</div></div>
+      <div><div class="k">温差 ΔT</div><div class="v" id="sdt">--</div></div>
+    </div>
+    <div class="k" id="vent" style="margin-top:8px">—</div>
+  </div>
   <div class="card" style="grid-column:1/-1">
     <div class="k">事件记录</div>
     <ul id="evts"></ul>
@@ -325,10 +384,57 @@ async function tick(){
   try{
     const s = await (await fetch('/state')).json();
     document.body.classList.toggle('alert', !!s.alert);
+    const night = !!s.night;
+    const sen = s.sensor || null;
+    const fmt = (v, d=1) => (v===undefined || v===null || isNaN(v)) ? '—' : Number(v).toFixed(d);
+    const okEnv = !!(sen && sen.valid);
+    document.getElementById('stemp').textContent = okEnv ? fmt(sen.Temp)+' ℃' : '—';
+    document.getElementById('shum').textContent  = okEnv ? fmt(sen.Hum,0)+' %' : '—';
+    document.getElementById('snh3').textContent  = sen ? fmt(sen.NH3,2) : '—';
+    document.getElementById('sco2').textContent  = sen ? fmt(sen.CO2,0)+' ppm' : '—';
+    const gtmp = (k) => (sen && sen[k] !== undefined && Math.abs(Number(sen[k])) < 60) ? fmt(sen[k])+' ℃' : '—';
+    document.getElementById('st1').textContent = gtmp('GrainT1');
+    document.getElementById('st2').textContent = gtmp('GrainT2');
+    document.getElementById('st3').textContent = gtmp('GrainT3');
+    document.getElementById('sdt').textContent = (sen && sen.dT !== null && sen.dT !== undefined) ? fmt(sen.dT)+' ℃' : '—';
+    const ventEl = document.getElementById('vent');
+    if (!sen) {
+      ventEl.textContent = '未收到粮情数据';
+      ventEl.style.color = '#6b7280';
+    } else if (sen.stale) {
+      ventEl.textContent = `⚠ 粮情数据超时（最后更新 ${sen.age_s||'?'} 秒前），请检查串口`;
+      ventEl.style.color = '#d48806';
+    } else if (sen.points >= 2) {
+      ventEl.textContent = sen.vent
+        ? `⚠ 温差 ${fmt(sen.dT)}℃ ≥ 3℃，依据 LS/T 1202 建议启动机械通风`
+        : `✓ 温差 ${fmt(sen.dT)}℃ < 3℃，暂不需通风（LS/T 1202）`;
+      ventEl.style.color = sen.vent ? '#ff9c6e' : '#3ddc84';
+    } else {
+      ventEl.textContent = `粮温有效测点 ${sen.points} 个（不足 2 个），无法判定温差`;
+      ventEl.style.color = '#6b7280';
+    }
+    const okFresh = !!(sen && !sen.stale);
+    const hot = okEnv && okFresh && (Number(sen.Temp) >= 28 || Number(sen.Hum) >= 70);
+    const dTbad = !!(okFresh && sen.points >= 2 && sen.vent);
+    const hiEnv = hot || dTbad;
+    const banner = document.getElementById('banner');
+    if (hiEnv) {
+      const why = dTbad ? `粮堆温差 ${fmt(sen.dT)}℃ 超限` : `高温高湿 ${fmt(sen.Temp)}℃/${fmt(sen.Hum,0)}%RH`;
+      banner.textContent = `⚠ ${why} + 人员作业 · ${s.site?.warehouse||''}号仓（滞留 ${s.dwell_s||0} 秒）`;
+      banner.style.background = '#c0392b';
+    } else {
+      banner.textContent = night
+        ? `⚠ 非作业时段 · ${s.site?.warehouse||''}号仓检测到人员进入（滞留 ${s.dwell_s||0} 秒）`
+        : `注意 · ${s.site?.warehouse||''}号仓作业区有人员进入（滞留 ${s.dwell_s||0} 秒）`;
+      banner.style.background = night ? '#ff4d4f' : '#d48806';
+    }
+    document.getElementById('site').textContent =
+      `${s.site?.warehouse||'—'}号仓 · ${s.site?.shift||'—'} · 保管员 ${s.site?.keeper||'—'}`;
     document.getElementById('status').textContent =
       !s.running ? '已停止'
       : ((s.last_frame_ago !== null && s.last_frame_ago > 1.5) ? '运行中·无目标' : '运行中');
-    document.getElementById('fps').textContent = s.fps ? s.fps.toFixed(1) : '--';
+    document.getElementById('fps').textContent =
+      (s.last_frame_ago !== null && s.last_frame_ago > 1.5) ? '—' : (s.fps ? s.fps.toFixed(1) : '--');
     document.getElementById('cnt').textContent = s.alert_count;
     document.getElementById('up').textContent = Math.floor(s.uptime/60)+' 分';
     document.getElementById('cam').textContent = s.camera;
@@ -337,9 +443,10 @@ async function tick(){
       || '<li class="muted">暂无目标</li>';
     const ev = await (await fetch('/events')).json();
     document.getElementById('evts').innerHTML = ev.map(e=>
-      `<li><span class="muted">${e.ts}</span><span class="tag">${e.type==='alert_start'?'进入':'解除'}</span>
-       <span>${(e.labels||[]).join(', ')}</span>
-       <span class="muted">${e.duration_s?('持续 '+e.duration_s+'s'):''}</span></li>`).join('')
+      `<li><span class="muted">${e.ts}</span>
+       <span class="tag" style="${e.level==='high'?'background:#5c1a1a;color:#ff9c9c':''}">${e.type==='alert_start'?(e.level==='high'?'夜间进入':'进入'):'解除'}</span>
+       <span>${e.labels_cn || (e.labels||[]).join(', ')}</span>
+       <span class="muted">${e.warehouse?('· '+e.warehouse+'号仓'):''} ${e.duration_s?('滞留 '+e.duration_s+'s'):''}</span></li>`).join('')
       || '<li class="muted">暂无事件</li>';
   }catch(e){ document.getElementById('status').textContent='连接断开'; }
 }
@@ -368,7 +475,11 @@ def trigger_alert(seconds=4.0, source="voice"):
         "type": "alert_start",
         "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
         "labels": [source],
+        "labels_cn": cn_labels([source]),
         "zone": "voice_command",
+        "warehouse": STATE["site"].get("warehouse", "—"),
+        "shift": STATE["site"].get("shift", "—"),
+        "level": "voice",
     })
     print("[VOICE] 语音触发告警，保持 %.0f 秒" % seconds)
 
@@ -393,6 +504,71 @@ def trigger_alert(seconds=4.0, source="voice"):
     return seconds
 
 
+def read_sensor():
+    """读粮情桥接写入的 sensor.json，并计算粮堆温差与通风建议
+
+    依据 LS/T 1202《储粮机械通风技术规程》：粮堆温差 ΔT ≥ 3℃ 应通风。
+
+    两道有效性校验（都是实机上踩出来的）：
+      1. 探头掉线时 DS18B20 会返回 -0.5 / -3.6 这类接近 0 的假值，
+         单看数值范围过滤不掉，必须用 SHT30 的仓温做参照比对；
+      2. 串口断了以后 sensor.json 会停在最后一帧，必须按时间戳判超时，
+         否则看板会一直展示过期的"正常"数据。
+    """
+    p = os.path.join(BASE, "sensor.json")
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+
+    # —— 超时判定 ——
+    stale = True
+    ts = d.get("ts")
+    if ts:
+        try:
+            age = time.time() - time.mktime(time.strptime(ts, "%Y-%m-%d %H:%M:%S"))
+            stale = age > 30
+            d["age_s"] = int(age)
+        except Exception:
+            pass
+    d["stale"] = stale
+
+    # —— 仓温作为参照 ——
+    ambient = None
+    try:
+        t = float(d.get("Temp"))
+        if -20 <= t <= 60 and float(d.get("Hum")) > 1:
+            ambient = t
+    except Exception:
+        pass
+
+    ts_pts = []
+    for k in ("GrainT1", "GrainT2", "GrainT3"):
+        try:
+            v = float(d.get(k))
+        except Exception:
+            continue
+        if not (-30 <= v <= 70):
+            continue
+        # 与仓温相差超过 15℃ 视为异常值（粮堆内外温差不会这么大）
+        if ambient is not None and abs(v - ambient) > 15:
+            continue
+        ts_pts.append(v)
+
+    if len(ts_pts) >= 2:
+        d["dT"] = round(max(ts_pts) - min(ts_pts), 1)
+        d["t_avg"] = round(sum(ts_pts) / len(ts_pts), 1)
+        d["vent"] = d["dT"] >= 3.0
+    else:
+        d["dT"] = None
+        d["vent"] = False
+    d["points"] = len(ts_pts)
+    return d
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -401,15 +577,25 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/state"):
             with LOCK:
                 s = dict(STATE)
-                s["uptime"] = int(time.time() - START_TS)
+                s["uptime"] = int(time.monotonic() - MONO_START)
+                s["dwell_s"] = int(time.time() - STATE["alert_since"]) if STATE["alert_since"] else 0
+                s["night"] = is_night(CFG)
+                s["sensor"] = read_sensor()
             body = json.dumps(s, ensure_ascii=False).encode()
             ctype = "application/json; charset=utf-8"
         elif self.path.startswith("/events"):
             items = []
             try:
                 with open(EVENT_PATH, "r", encoding="utf-8") as f:
-                    lines = f.readlines()[-40:]
-                items = [json.loads(x) for x in lines if x.strip()]
+                    lines = f.readlines()[-60:]
+                for x in lines:
+                    x = x.strip()
+                    if not x:
+                        continue
+                    try:
+                        items.append(json.loads(x))
+                    except Exception:
+                        continue
                 items.reverse()
             except FileNotFoundError:
                 pass
